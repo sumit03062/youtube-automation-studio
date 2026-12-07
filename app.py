@@ -193,6 +193,70 @@ def render_clip(input_video: str, start_sec: float, end_sec: float, output_path:
     return output_path
 
 
+def format_timestamp(seconds: float) -> str:
+    whole = int(seconds)
+    minutes, second = divmod(whole, 60)
+    fraction = f"{seconds - whole:.6f}".rstrip("0").rstrip(".")[1:]
+    return f"{minutes:02d}:{second:02d}{fraction}"
+
+
+def parse_timestamp(value: str) -> float:
+    parts = value.strip().split(":")
+    if len(parts) not in (2, 3) or not all(p.isdecimal() for p in parts[:-1]):
+        raise ValueError("Use MM:SS or HH:MM:SS.")
+    if not re.fullmatch(r"[0-9]{1,2}(?:\.[0-9]{1,6})?", parts[-1]):
+        raise ValueError("Use MM:SS or HH:MM:SS.")
+    seconds = float(parts[-1])
+    if seconds >= 60 or (len(parts) == 3 and int(parts[1]) >= 60):
+        raise ValueError("Check the minutes and seconds in your timestamp.")
+    minutes = int(parts[-2])
+    hours = int(parts[0]) if len(parts) == 3 else 0
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def select_clip_range(duration: float) -> tuple[float, float]:
+    state = st.session_state
+    if duration <= 0:
+        st.warning("The video duration could not be read.")
+        return 0.0, 0.0
+
+    def update_timestamps():
+        start, end = state["trim_slider"]
+        state["trim_start"] = format_timestamp(start)
+        state["trim_end"] = format_timestamp(end)
+        state["trim_last_range"] = (round(start, 6), round(end, 6))
+
+    with st.container(border=True):
+        st.markdown("**Clip timeline**")
+        state.setdefault("trim_start", "00:00")
+        state.setdefault("trim_end", format_timestamp(min(60.0, duration)))
+        start_col, end_col = st.columns(2)
+        start = start_col.text_input("Start time", value=None, key="trim_start") or ""
+        end = end_col.text_input("End time", value=None, key="trim_end") or ""
+        st.caption("Type MM:SS or HH:MM:SS and press Enter, or drag the handles below.")
+        try:
+            selection = (parse_timestamp(start), parse_timestamp(end))
+            if not 0 <= selection[0] < selection[1] <= duration:
+                raise ValueError("Start must be before end, and both must fit within the video.")
+        except ValueError as exc:
+            st.warning(str(exc))
+            return 0.0, 0.0
+
+        # Keep the window still while dragging. Recenter it when timestamps are typed.
+        if selection != state.get("trim_last_range") or "trim_window" not in state:
+            state["trim_window"] = (max(0.0, selection[0] - 15), min(duration, selection[1] + 15))
+            state["trim_last_range"] = selection
+            state.pop("trim_slider", None)
+        left, right = state["trim_window"]
+        st.caption(f"Zoomed view · {format_timestamp(left)}–{format_timestamp(right)}")
+        return st.slider(
+            "Trim handles (seconds)", min_value=left, max_value=right,
+            value=selection,
+            step=0.01, key="trim_slider", on_change=update_timestamps,
+            label_visibility="collapsed",
+        )
+
+
 def format_seconds(seconds: float) -> str:
     m = int(seconds // 60)
     s = int(seconds % 60)
@@ -367,7 +431,7 @@ with tab_clip:
 
         with col_player:
             st.markdown("#### Source Video Preview")
-            st.video(selected_video)
+            preview = st.empty()
 
         with col_controls:
             st.markdown("#### Trimming & Formatting Settings")
@@ -379,6 +443,8 @@ with tab_clip:
                 st.session_state["manual_clips"] = []
                 st.session_state.pop("batch_results", None)
                 st.session_state.pop("manual_selection", None)
+                for key in ("trim_start", "trim_end", "trim_slider", "trim_window", "trim_last_range", "trim_preview"):
+                    st.session_state.pop(key, None)
             batch_clips = []
 
             # Choose manual timestamps or transcript-based clips
@@ -387,23 +453,17 @@ with tab_clip:
             if mode == "Interactive Timeline (Instant)":
                 st.caption(f"Total Video Length: **{format_seconds(duration)}** ({duration:.1f}s)")
                 
-                time_range = st.slider(
-                    "Select Start & End Time (Seconds)",
-                    min_value=0.0,
-                    max_value=float(duration),
-                    value=(0.0, min(60.0, float(duration))),
-                    step=0.5
-                )
-                start_s, end_s = time_range
+                start_s, end_s = select_clip_range(float(duration))
+                valid_range = end_s > start_s
+                if st.button("Preview from start", disabled=not valid_range):
+                    st.session_state["trim_preview"] = int(start_s)
                 clip_dur = end_s - start_s
                 
                 # Indicator badge for shorts duration
-                if clip_dur <= 60:
-                    st.success(f"⏱️ Selected Duration: **{clip_dur:.1f}s** (Optimal for YouTube Shorts, TikTok, Reels)")
-                else:
-                    st.warning(f"⏱️ Selected Duration: **{clip_dur:.1f}s** (Note: YouTube Shorts max is 60s)")
+                if valid_range:
+                    st.caption(f"Clip length · {clip_dur:.2f} seconds")
 
-                if st.button("Add This Range to Batch", disabled=end_s <= start_s):
+                if st.button("Add This Range to Batch", disabled=not valid_range):
                     queue = st.session_state["manual_clips"]
                     if (start_s, end_s) not in queue:
                         queue.append((start_s, end_s))
@@ -471,6 +531,7 @@ with tab_clip:
                     st.download_button("Download transcript JSON", json.dumps(result, ensure_ascii=False, indent=2),
                                        file_name=Path(selected_video).stem + ".transcript.json", mime="application/json")
 
+            preview.video(selected_video, start_time=st.session_state.get("trim_preview", 0))
             st.markdown("#### Aspect Ratio & Styling")
             aspect_choice = st.selectbox(
                 "Output Framing Format",
